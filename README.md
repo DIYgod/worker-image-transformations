@@ -27,26 +27,28 @@ Returns JSON:
 
 ## Local Development
 
+The Workers live in `cloudflare/image-proxy` and `cloudflare/image-transformer`. Each one is configured in its `cloudflare.config.ts` and uses the [`cf` CLI](https://developers.cloudflare.com/cf/). Run the commands below in a Worker's directory:
+
 ```bash
 pnpm install
 pnpm dev
 ```
 
-- `pnpm dev` runs Vite with the Cloudflare Workers dev server adapter.
+- `pnpm dev` runs `cf dev`, which starts Vite with the Cloudflare Vite plugin.
 
 ## Build & Deploy
 
 ```bash
-pnpm build   # Emits dist/worker_image_transformations
-pnpm deploy  # Builds and deploys via Wrangler
+pnpm build       # cf build: writes Build Output to .cloudflare/output/v0
+pnpm run deploy  # cf deploy: builds and deploys the Worker
 ```
 
 ## Cloudflare Type Synchronisation
 
-Whenever `wrangler.jsonc` changes, refresh the generated bindings:
+Whenever `cloudflare.config.ts` changes, regenerate the types:
 
 ```bash
 pnpm cf-typegen
 ```
 
-This command updates the `CloudflareBindings` type so that Hono routes have accurate autocompletion.
+This runs `cf workers types`, which writes the `Env` binding types and the Workers runtime types to `.cloudflare/types/index.d.ts`. `pnpm dev` and `pnpm build` refresh the same file.
