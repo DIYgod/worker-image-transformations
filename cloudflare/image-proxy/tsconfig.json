@@ -13,5 +13,9 @@
       "@cloudflare/workers-types",
       "vite/client"
     ]
-  }
+  },
+  "include": [
+    "**/*",
+    ".cloudflare/types"
+  ]
 }
