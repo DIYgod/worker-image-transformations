@@ -15,5 +15,9 @@
     ],
     "jsx": "react-jsx",
     "jsxImportSource": "hono/jsx"
-  }
+  },
+  "include": [
+    "**/*",
+    ".cloudflare/types"
+  ]
 }
