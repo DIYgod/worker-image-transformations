@@ -1,13 +1,19 @@
 import { Hono } from 'hono'
+import type { ContentfulStatusCode } from 'hono/utils/http-status'
 
 import { ensureCodecsInitialised } from './lib/codec-init'
 import { detectImageFormat } from './lib/detect-format'
 import { buildUpstreamHeaders, normalizeImageUrl } from './lib/image-fetcher'
 import { decodeImage } from './lib/image-processor'
+import { passThroughImage } from './lib/pass-through'
 
 const app = new Hono()
 
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 365
+
+// An upstream error status passes on to the client; anything else is a bad gateway
+const toErrorStatus = (status: number): ContentfulStatusCode =>
+  (status >= 400 && status < 600 ? status : 502) as ContentfulStatusCode
 
 // Prevent infinite loop when Cloudflare image resizing calls back to worker
 const isImageResizingRequest = (request: Request): boolean => {
@@ -91,6 +97,37 @@ app.get('/', async (c) => {
     return c.json({ error: 'Unsupported output format requested' }, 400)
   }
 
+  const headers = buildUpstreamHeaders(parsed)
+
+  // Without a size or a format there is nothing to transform, so the original goes out as it is.
+  // The clients ask for this when they only need the proxy to reach a host, and Cloudflare Images
+  // would bill such a request as a transformation all the same.
+  if (widthParam === undefined && heightParam === undefined && !requestedTargetFormat) {
+    try {
+      const upstream = await fetch(parsed.toString(), {
+        headers,
+        redirect: 'follow',
+        cf: {
+          cacheEverything: true,
+          cacheTtl: CACHE_TTL_SECONDS
+        }
+      })
+
+      if (!upstream.ok) {
+        return c.json({ error: `Failed to fetch image: ${upstream.statusText}` }, toErrorStatus(upstream.status))
+      }
+
+      const original = await passThroughImage(upstream, `public, max-age=${CACHE_TTL_SECONDS}`)
+      if (original) {
+        return original
+      }
+      // Not a raster image: transform it as before, which rejects non-images and sanitises SVG
+    } catch (error) {
+      console.error('Image pass-through failed:', error)
+      return c.json({ error: 'Failed to fetch image' }, 502)
+    }
+  }
+
   // Build cf.image options
   const imageOptions: RequestInitCfPropertiesImage = {
     fit: 'cover'
@@ -106,8 +143,6 @@ app.get('/', async (c) => {
     imageOptions.format = requestedTargetFormat
   }
 
-  const headers = buildUpstreamHeaders(parsed)
-
   try {
     const response = await fetch(parsed.toString(), {
       headers,
@@ -120,7 +155,7 @@ app.get('/', async (c) => {
     })
 
     if (!response.ok) {
-      return c.json({ error: `Failed to fetch/transform image: ${response.statusText}` }, response.status >= 400 && response.status < 600 ? response.status : 502)
+      return c.json({ error: `Failed to fetch/transform image: ${response.statusText}` }, toErrorStatus(response.status))
     }
 
     const responseHeaders = new Headers()
@@ -167,7 +202,7 @@ app.get('/meta/', async (c) => {
     })
 
     if (!response.ok) {
-      return c.json({ error: `Failed to fetch image: ${response.statusText}` }, response.status >= 400 && response.status < 600 ? response.status : 502)
+      return c.json({ error: `Failed to fetch image: ${response.statusText}` }, toErrorStatus(response.status))
     }
 
     const buffer = await response.arrayBuffer()
