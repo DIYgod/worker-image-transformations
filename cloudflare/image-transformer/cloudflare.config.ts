@@ -1,4 +1,4 @@
-import { defineConfig } from 'cf/config'
+import { bindings, defineConfig } from 'cf/config'
 
 export default defineConfig({
   worker: {
@@ -13,6 +13,17 @@ export default defineConfig({
       logs: {
         enabled: true
       }
+    },
+    // The resize backend, see README.md: `cf-image` (Cloudflare Images), or `imgproxy` (the VM)
+    // for IMGPROXY_PERCENTAGE percent of sources and cf.image for the rest. imgproxy also needs
+    // the secrets IMGPROXY_KEY, IMGPROXY_SALT and ORIGIN_AUTH_TOKEN, which are set on the Worker,
+    // not here; without them every request stays on cf.image.
+    env: {
+      RESIZE_BACKEND: bindings.text('cf-image'),
+      IMGPROXY_PERCENTAGE: bindings.text('10'),
+      IMGPROXY_URL: bindings.text('https://img-origin.folo.is'),
+      // Must equal IMGPROXY_ALLOWED_SOURCES on the VM
+      IMGPROXY_SOURCE_URL: bindings.text('https://img.folo.is/source')
     }
   }
 })

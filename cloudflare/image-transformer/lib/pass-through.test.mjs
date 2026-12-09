@@ -40,6 +40,27 @@ test('passes a body shorter than the sniffed prefix through whole', async () => 
   assert.deepEqual([...new Uint8Array(await response.arrayBuffer())], body)
 })
 
+test('does not wait for the rest of a body longer than the sniffed prefix', { timeout: 2000 }, async () => {
+  const head = [...PNG_SIGNATURE, ...new Array(56).fill(7)]
+  const tail = new Array(64).fill(9)
+  const chunks = [head, tail]
+  // Pull-based, like a network body: the end is known only once the reader asks for more
+  const upstream = new Response(
+    new ReadableStream({
+      pull(controller) {
+        const chunk = chunks.shift()
+        if (chunk) controller.enqueue(new Uint8Array(chunk))
+        else controller.close()
+      }
+    })
+  )
+
+  const response = await passThroughImage(upstream, CACHE_CONTROL)
+
+  assert.ok(response)
+  assert.deepEqual([...new Uint8Array(await response.arrayBuffer())], [...head, ...tail])
+})
+
 test('leaves anything but a raster image to the transformation', async () => {
   const svg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>')
   const upstream = new Response(streamOf([...svg]), { headers: { 'Content-Type': 'image/svg+xml' } })

@@ -12,7 +12,9 @@ const readPrefix = async (stream: ReadableStream<Uint8Array>, length: number): P
       received += value.byteLength
     }
   } finally {
-    await reader.cancel().catch(() => {})
+    // Not awaited: cancelling one branch of a tee settles only once the other branch is cancelled
+    // too or the source is read to its end, which waits on the caller reading the body branch
+    reader.cancel().catch(() => {})
   }
 
   const prefix = new Uint8Array(received)
