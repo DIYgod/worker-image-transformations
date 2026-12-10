@@ -53,8 +53,9 @@ Without all three, or with a key or salt that is not hex, every request stays on
 
 - The Worker signs an imgproxy URL with `rs:fill:<width>:<height>:1`, which is `fit: cover` with enlarging (`0` for a side not given). Width and height are capped at 2048 in proportion. A requested format becomes the extension; without one, imgproxy picks from its `IMGPROXY_PREFERRED_FORMATS`.
 - The source in that URL is `/source?url=<original>&sig=<HMAC>` on `IMGPROXY_SOURCE_URL`. `/source` fetches the original with the Referer table and caches it for an hour. imgproxy needs no custom headers, and originals still come through Cloudflare's network.
-- The Worker fetches the result with `cacheEverything`. A 2xx is cached for a year. A 404, 410 or 422 (the source is missing, too large or not an image) is cached for an hour, so imgproxy does not redo it on every request. Other errors are not cached. The format is part of the URL, so it is part of the cache key.
+- The Worker fetches the result with `cacheEverything`. A 2xx is cached for a year. A 404, 410 or 422 (the source is missing, too large or not an image) is cached for five minutes, so imgproxy does not redo it on every request; not longer, since imgproxy also answers 404 when it cannot reach a source and 422 for a body cut short. Other errors are not cached. The format is part of the URL, so it is part of the cache key.
 - **Fallback.** On an error status, a response that is not an image, a network error, or after waiting 5 seconds, the Worker serves the original unresized, like the sizeless pass-through, with `Cache-Control: public, max-age=300`. An original that is not a raster image (SVG, HEIC) goes to `cf.image` instead, as before. After a timeout, the request to imgproxy goes on in the background for up to 25 seconds, so the resized image still reaches the edge cache.
+- **Guards.** A source on this Worker's own hostnames or on the imgproxy origin, and any request that `/source` makes (marked with `X-Image-Transformer-Hop`), resizes with `cf.image`, so one imgproxy job cannot start another. The `IMGPROXY_RATE_LIMITER` binding allows each client IP 600 imgproxy resizes a minute per Cloudflare location; beyond that the client gets originals.
 - Responses carry `X-Resize-Backend: imgproxy` or `X-Resize-Backend: original`; `cf.image` responses carry no such header.
 - Logs:
   - `imgproxy`: one per cache miss, with `cache`, `status` and `elapsedMs`;
@@ -73,11 +74,13 @@ imgproxy settings the Worker expects:
 
 Vars belong to a Worker version, so each change is a new version. `image-transformer` has Custom Domains that `cloudflare.config.ts` does not list, so deploy it with versions and deployments rather than `cf deploy`. Run these in `cloudflare/image-transformer` with the global `cf`:
 
-1. Secrets, once, after a version with this code serves 100% of traffic. `/source` answers only once the live version has `IMGPROXY_KEY`, and preview versions use it too. This creates and deploys one version:
+1. Secrets, once, after a version with this code serves 100% of traffic. `/source` answers only once the live version has `IMGPROXY_KEY`, and preview versions use it too. This creates and deploys one version; each value becomes a secret object, `{"type": "secret_text", "text": …}`:
 
    ```bash
-   jq -s add <(op read "op://Folo Server/folo-vm-secrets/imgproxy") <(op read "op://Folo Server/folo-vm-secrets/caddy") | wrangler secret bulk --name image-transformer
+   jq -s 'add | map_values({type: "secret_text", text: .})' <(op read "op://Folo Server/folo-vm-secrets/imgproxy") <(op read "op://Folo Server/folo-vm-secrets/caddy") | cf workers secrets bulk --worker image-transformer --secrets @/dev/stdin
    ```
+
+   Check with `cf workers secrets list --worker image-transformer`, which shows names only.
 
 2. Change the vars in `cloudflare.config.ts`, for example `RESIZE_BACKEND` to `imgproxy`, then upload and check a preview:
 

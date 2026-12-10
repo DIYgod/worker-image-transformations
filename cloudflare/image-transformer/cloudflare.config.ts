@@ -23,7 +23,10 @@ export default defineConfig({
       IMGPROXY_PERCENTAGE: bindings.text('10'),
       IMGPROXY_URL: bindings.text('https://img-origin.folo.is'),
       // Must equal IMGPROXY_ALLOWED_SOURCES on the VM
-      IMGPROXY_SOURCE_URL: bindings.text('https://img.folo.is/source')
+      IMGPROXY_SOURCE_URL: bindings.text('https://img.folo.is/source'),
+      // imgproxy resizes by client IP; keep the limit equal to IMGPROXY_RATE_LIMIT_PER_MINUTE.
+      // The namespace is account-wide: another Worker with the same id would share the counts.
+      IMGPROXY_RATE_LIMITER: bindings.rateLimit({ namespace: '7341', simple: { limit: 600, period: 60 } })
     }
   }
 })

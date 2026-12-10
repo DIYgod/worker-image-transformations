@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { afterEach, beforeEach, mock, test } from 'node:test'
 
 import { buildSourceUrl, signImgproxyPath, verifySourceSignature } from './imgproxy.ts'
-import { createResizeRoutes } from './resize-routes.ts'
+import { SOURCE_HOP_HEADER, createResizeRoutes, isOwnSource } from './resize-routes.ts'
 
 const KEY = 'ab'.repeat(32)
 const SALT = 'cd'.repeat(32)
@@ -147,9 +147,9 @@ test('resizes with imgproxy through a signed URL and the edge cache', async () =
     cacheEverything: true,
     cacheTtlByStatus: {
       '200-299': YEAR,
-      '404': 3600,
-      '410': 3600,
-      '422': 3600,
+      '404': 300,
+      '410': 300,
+      '422': 300,
       '400-403': -1,
       '405-409': -1,
       '411-421': -1,
@@ -460,4 +460,85 @@ test('refuses source requests it did not sign', async () => {
   // Without the key the route does not exist
   assert.equal((await app.request(sourceUrl, {}, {})).status, 404)
   assert.equal(calls.length, 0)
+})
+
+test('never sends this Worker or the imgproxy origin to imgproxy', async () => {
+  mockFetch(['https://', () => new Response(WEBP, { headers: { 'Content-Type': 'image/webp' } })])
+  const app = createResizeRoutes()
+
+  for (const source of [
+    'https://img.folo.is/?url=https%3A%2F%2Fexample.com%2Fa.png&width=96',
+    'https://IMG.FOLO.IS./x.png',
+    'https://img.follow.is/?url=x',
+    'https://webp.follow.is/?url=x',
+    'https://image-transformer.rss3.workers.dev/?url=x',
+    'https://some-alias-image-transformer.rss3.workers.dev/?url=x',
+    'https://img-origin.example/abc/rs:fill:1:1:1/x',
+    'https://requested.example/?url=x'
+  ]) {
+    calls = []
+    const response = await app.request(
+      resizeUrl({ url: source, width: '96', height: '96' }, 'https://requested.example'),
+      {},
+      IMGPROXY_ENV
+    )
+    assert.equal(response.status, 200, source)
+    assert.equal(calls.length, 1, source)
+    assert.ok(calls[0].init.cf.image, `${source} resized with cf.image`)
+  }
+  assert.equal(isOwnSource(new URL('https://example.com/a.png'), 'https://img.folo.is/', IMGPROXY_ENV), false)
+})
+
+test('resizes with cf.image when the request comes from /source', async () => {
+  mockFetch(['https://example.com/', () => new Response(WEBP, { headers: { 'Content-Type': 'image/webp' } })])
+
+  const response = await createResizeRoutes().request(
+    resizeUrl({ url: 'https://example.com/a.png', width: '96' }),
+    { headers: { [SOURCE_HOP_HEADER]: 'source' } },
+    IMGPROXY_ENV
+  )
+
+  assert.equal(response.status, 200)
+  assert.equal(calls.length, 1)
+  assert.ok(calls[0].init.cf.image)
+})
+
+test('marks the originals /source fetches, so they cannot start another imgproxy job', async () => {
+  mockFetch(['https://example.com/', () => new Response(PNG, { headers: { 'Content-Type': 'image/png' } })])
+
+  const sourceUrl = await buildSourceUrl('https://img.folo.is/source', 'https://example.com/a.png', KEY)
+  await createResizeRoutes().request(sourceUrl, {}, IMGPROXY_ENV)
+
+  assert.equal(calls[0].init.headers.get(SOURCE_HOP_HEADER), 'source')
+})
+
+test('serves originals to a client over the imgproxy rate limit', async () => {
+  mockFetch(['https://img-origin.example/', () => new Response(WEBP, { headers: { 'Content-Type': 'image/webp' } })], serveOriginalPng)
+  const keys = []
+  let allowed = 1
+  const env = {
+    ...IMGPROXY_ENV,
+    IMGPROXY_RATE_LIMITER: {
+      limit: async ({ key }) => {
+        keys.push(key)
+        return { success: allowed-- > 0 }
+      }
+    }
+  }
+  const app = createResizeRoutes()
+  const request = () =>
+    app.request(
+      resizeUrl({ url: 'https://example.com/a.png', width: '160', height: '160' }),
+      { headers: { 'cf-connecting-ip': '203.0.113.7' } },
+      env
+    )
+
+  const first = await request()
+  assert.equal(first.headers.get('X-Resize-Backend'), 'imgproxy')
+
+  calls = []
+  await assertServedOriginal(await request())
+  assert.equal(calls.length, 1, 'imgproxy was not asked')
+  assert.equal(fallbackReason(), 'rate-limited')
+  assert.deepEqual(keys, ['203.0.113.7', '203.0.113.7'])
 })

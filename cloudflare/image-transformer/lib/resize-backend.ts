@@ -18,6 +18,8 @@ export type ResizeEnv = {
   IMGPROXY_SALT?: string
   /** Secret: the X-Folo-Origin-Auth value that the imgproxy origin requires. */
   ORIGIN_AUTH_TOKEN?: string
+  /** Rate limiter of imgproxy resizes, by client IP. */
+  IMGPROXY_RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> }
 }
 
 export type ImgproxyConfig = {

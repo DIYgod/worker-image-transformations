@@ -27,12 +27,14 @@ export const IMGPROXY_WAIT_MS = 5000
 // VM), and the Workers runtime ends background work 30 s after the response.
 export const IMGPROXY_ABORT_MS = 25_000
 
-const FAILURE_CACHE_TTL_SECONDS = 60 * 60
+// As long as an original served in place of a resized image
+const FAILURE_CACHE_TTL_SECONDS = 300
 
-// imgproxy's results are kept a year, like cf.image's. Failures that will not change soon, a source
-// that is missing (404, 410), too large or not an image (422), are kept an hour, so that imgproxy
-// does not redo them on every request. Other errors are not cached at all, so that refusals by the
-// source (403, 429), overload or a deploy on the VM do not stick to an image.
+// imgproxy's results are kept a year, like cf.image's. A source that is missing (404, 410), too
+// large or not an image (422) is kept five minutes, so that imgproxy does not redo it on every
+// request. Not longer: imgproxy also answers 404 when the source cannot be reached (DNS, TLS, a
+// reset, too many redirects) and 422 when its body is cut short. Other errors are not cached at
+// all, so that refusals by the source (403, 429), overload or a deploy on the VM do not stick.
 const IMGPROXY_CACHE: RequestInitCfProperties = {
   cacheEverything: true,
   cacheTtlByStatus: {
@@ -52,6 +54,36 @@ const IMGPROXY_CACHE: RequestInitCfProperties = {
 const SOURCE_CACHE_TTL_SECONDS = 60 * 60
 
 const ORIGIN_AUTH_HEADER = 'X-Folo-Origin-Auth'
+
+// Set on the originals /source fetches. Should one lead back to this Worker, through its own URL or a
+// redirect, that request resizes with cf.image, so that one imgproxy job cannot start another.
+export const SOURCE_HOP_HEADER = 'X-Image-Transformer-Hop'
+
+// This Worker's hostnames: its Custom Domains, and its workers.dev and preview URLs
+const OWN_HOSTNAMES = new Set(['img.folo.is', 'img.follow.is', 'webp.follow.is', 'image-transformer.rss3.workers.dev'])
+const OWN_PREVIEW_SUFFIX = '-image-transformer.rss3.workers.dev'
+
+const hostnameOf = (url: string | undefined): string | null => {
+  try {
+    return url ? new URL(url).hostname : null
+  } catch {
+    return null
+  }
+}
+
+/** Whether a source is this Worker itself, or the imgproxy origin, which must not be fetched through imgproxy. */
+export const isOwnSource = (source: URL, requestUrl: string, env: ResizeEnv): boolean => {
+  const hostname = source.hostname.toLowerCase().replace(/\.$/, '')
+  return (
+    OWN_HOSTNAMES.has(hostname) ||
+    hostname.endsWith(OWN_PREVIEW_SUFFIX) ||
+    [requestUrl, env.IMGPROXY_SOURCE_URL, env.IMGPROXY_URL].some((url) => hostnameOf(url) === hostname)
+  )
+}
+
+// A client gets this many imgproxy resizes a minute, by IP and per Cloudflare location; beyond it,
+// originals. It bounds what one client can queue on the VM.
+export const IMGPROXY_RATE_LIMIT_PER_MINUTE = 600
 
 // imgproxy reads the format from the bytes, so /source sends them as opaque bytes that a browser
 // neither renders nor runs, should a signed URL ever leak
@@ -308,6 +340,16 @@ const resizeWithImgproxy = async (
   timeouts: ImgproxyTimeouts
 ): Promise<Response> => {
   const startedAt = Date.now()
+  const limiter = c.env?.IMGPROXY_RATE_LIMITER
+  const clientIp = c.req.header('cf-connecting-ip')
+  if (limiter && clientIp) {
+    const { success } = await limiter.limit({ key: clientIp }).catch(() => ({ success: true }))
+    if (!success) {
+      console.warn({ message: 'imgproxy failed, falling back', reason: 'rate-limited', host: source.hostname })
+      return serveFallback(c, source, headers, target)
+    }
+  }
+
   let result: ImgproxyResult
   try {
     const sourceRoute = config.sourceUrl ?? `${new URL(c.req.url).origin}/source`
@@ -440,8 +482,10 @@ export const createResizeRoutes = ({
       format: requestedTargetFormat ?? undefined
     }
 
-    const backend = pickResizeBackend(c.env ?? {}, parsed.toString())
-    if (backend.name === 'imgproxy') {
+    const env = c.env ?? {}
+    const viaSource = c.req.header(SOURCE_HOP_HEADER) !== undefined
+    const backend = viaSource || isOwnSource(parsed, c.req.url, env) ? null : pickResizeBackend(env, parsed.toString())
+    if (backend?.name === 'imgproxy') {
       return resizeWithImgproxy(c, parsed, headers, target, backend.config, timeouts)
     }
     return resizeWithCfImage(c, parsed, headers, target)
@@ -472,7 +516,9 @@ export const createResizeRoutes = ({
     }
 
     try {
-      const upstream = await fetchOriginal(parsed, buildUpstreamHeaders(parsed), SOURCE_CACHE_TTL_SECONDS)
+      const upstreamHeaders = buildUpstreamHeaders(parsed)
+      upstreamHeaders.set(SOURCE_HOP_HEADER, 'source')
+      const upstream = await fetchOriginal(parsed, upstreamHeaders, SOURCE_CACHE_TTL_SECONDS)
       if (!upstream.ok) {
         await upstream.body?.cancel().catch(() => {})
         return new Response(null, { status: toErrorStatus(upstream.status) })
